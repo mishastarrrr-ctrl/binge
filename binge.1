@@ -1,0 +1,64 @@
+.TH BINGE 1 "December 2026" "binge 1.0.0" "User Commands"
+.SH NAME
+binge \- search and watch video, films, concerts and your own files from the terminal
+.SH SYNOPSIS
+.B binge
+[\fIoptions\fR] [\fIwords\fR | \fIlink\fR | \fIfile\fR]
+.SH DESCRIPTION
+With no arguments, binge offers what you were watching, or a search.
+Words search YouTube, the Internet Archive and your own files.
+.SH OPTIONS
+.TP
+\fB\-c\fR, \fB\-\-continue\fR
+Continue the last thing you watched.
+.TP
+\fB\-f\fR, \fB\-\-from\fR \fIsource\fR
+Search one source: youtube, archive or files.
+.TP
+\fB\-e\fR, \fB\-\-episode\fR, \fB\-r\fR, \fB\-\-range\fR \fIn\fR
+Episode or range: 3, 2\-5, \-1 (last) or S01E04.
+.TP
+\fB\-S\fR, \fB\-\-select\-nth\fR \fIn\fR
+Take the nth result without asking.
+.TP
+\fB\-q\fR, \fB\-\-quality\fR \fIquality\fR
+best, worst, or a height such as 720.
+.TP
+\fB\-d\fR, \fB\-\-download\fR
+Download instead of playing.
+.TP
+\fB\-v\fR, \fB\-\-vlc\fR
+Play in VLC.
+.TP
+\fB\-s\fR, \fB\-\-syncplay\fR
+Watch with friends through Syncplay.
+.TP
+\fB\-D\fR, \fB\-\-delete\fR
+Delete watch history.
+.TP
+\fB\-\-rofi\fR, \fB\-\-dmenu\fR
+Use another menu instead of fzf.
+.TP
+\fB\-\-no\-detach\fR
+Keep the player attached to the terminal.
+.TP
+\fB\-\-exit\-after\-play\fR
+Quit when the player closes.
+.TP
+\fB\-U\fR, \fB\-\-update\fR
+Update binge.
+.TP
+\fB\-V\fR, \fB\-\-version\fR
+Show the version.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Show help.
+.SH ENVIRONMENT
+BINGE_LIBRARY, BINGE_PLAYER, BINGE_PLAYER_FLAGS, BINGE_QUALITY, BINGE_DOWNLOAD_DIR, BINGE_MENU,
+BINGE_MENU_FLAGS, BINGE_HIST_DIR, BINGE_NO_DETACH, BINGE_EXIT_AFTER_PLAY, NO_COLOR
+.SH FILES
+.TP
+~/.local/state/binge/history
+Watch history.
+.SH CREDITS
+A fork of ani\-cli by pystardust and contributors. GPL\-3.0.

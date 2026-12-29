@@ -1,0 +1,25 @@
+name: 'binge checks'
+on:
+  push:
+    branches:
+      - binge
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sh-checker:
+    name: Shellcheck + Shfmt
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Run the sh-checker
+      uses: luizm/action-sh-checker@master
+      env:
+        SHELLCHECK_OPTS: -s sh -o all -e 2250,2312
+        SHFMT_OPTS: -i 4 -ci -d
+    - name: Executable bit
+      run: test -x ./binge

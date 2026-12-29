@@ -1,0 +1,787 @@
+#!/bin/sh
+
+version_number="1.0.0"
+repo="${BINGE_REPO:-mishastarrrr-ctrl/binge}"
+
+# THE HOST: every line binge says out loud lives here
+
+host() {
+    _line="$1"
+    shift
+    case "$_line" in
+        tagline) printf "the channel that never signs off" ;;
+        welcome_back) printf "LADIES AND GENTLEMEN, look who's back! Where were we?" ;;
+        ask) printf "What are we watching TONIGHT? " ;;
+        resume_menu) printf "And now, back to our program: " ;;
+        new_search) printf "Search for something new" ;;
+        searching) printf "Scouring the airwaves for \"%s\"! Hold your applause!" "$1" ;;
+        results) printf "Your contestants, pick one: " ;;
+        episodes) printf "Which episode will it be? " ;;
+        tuning) printf "Tuning in! Don't touch that dial!" ;;
+        now_playing) printf "LIVE from your terminal, it's... %s!" "$1" ;;
+        after) printf "What a show! What's next? " ;;
+        quality) printf "Pick your picture: " ;;
+        saved) printf "We'll hold your seat! Run binge to pick this back up." ;;
+        finished) printf "TAKE A BOW! You finished %s!" "$1" ;;
+        up_next) printf "Marked as watched! Next time: %s" "$1" ;;
+        downloading) printf "Coming home with you tonight: %s!" "$1" ;;
+        downloaded) printf "It's all YOURS! Saved in %s" "$1" ;;
+        already_local) printf "Plot twist! That file is already on your computer: %s" "$1" ;;
+        history_cleared) printf "The slate is CLEAN! Watch history deleted." ;;
+        nothing_saved) printf "An empty stage! Nothing to continue yet. Search for something first." ;;
+        no_results) printf "The crowd goes silent... No results for \"%s\". Try fewer words." "$1" ;;
+        empty_library) printf "The shelves are bare! No media files in %s. Set BINGE_LIBRARY to your media folder." "$1" ;;
+        no_media) printf "Technical difficulties! No playable media found for %s." "$1" ;;
+        bad_episode) printf "That episode isn't on tonight's schedule: %s" "$1" ;;
+        source_down) printf "We've lost the signal from %s. Carrying on without it!" "$1" ;;
+        need_ytdlp) printf "YouTube and web video sit this one out until yt-dlp is installed." ;;
+        *) printf "%s" "$_line" ;;
+    esac
+}
+
+# LOOK: late-night neon
+
+if [ -z "${NO_COLOR:-}" ] && [ -t 2 ]; then
+    pink="$(printf '\033[1;38;5;205m')" cyan="$(printf '\033[1;38;5;51m')" dim="$(printf '\033[38;5;103m')" off="$(printf '\033[0m')"
+else
+    pink="" cyan="" dim="" off=""
+fi
+neon="fg+:51,bg+:236,hl:205,hl+:205,pointer:205,prompt:205,marker:51,info:103,query:51,border:205"
+
+# $1 = channel number
+banner() {
+    [ -t 2 ] || return 0
+    printf '\033[H\033[2J' >&2
+    printf "\n  %s▌▌ B I N G E ▐▐%s   %sch. %02d%s\n  %s~~~~~~~~~~~~~~~~~~~~~~~~~~%s\n  %s%s%s\n\n" \
+        "$pink" "$off" "$cyan" "$1" "$off" "$pink" "$off" "$dim" "$(host tagline)" "$off" >&2
+}
+
+say() {
+    printf "%s%s%s\n" "$cyan" "$(host "$@")" "$off" >&2
+}
+
+die() {
+    printf "%s%s%s\n" "$pink" "$(host "$@")" "$off" >&2
+    exit 1
+}
+
+# UI
+
+# shellcheck disable=SC2086
+# $1 = prompt, $2 = multi select flag
+menu() {
+    case "$menu_program" in
+        fzf)
+            [ -z "${NO_COLOR:-}" ] && set -- "$1" "$2" "--color=$neon"
+            fzf --reverse --cycle --height=~60% --pointer "▶" --prompt "$1" $2 ${3:+"$3"} $menu_extra_flags
+            ;;
+        rofi) rofi -sort -dmenu -i -p "$1" $2 $menu_extra_flags ;;
+        dmenu) dmenu -l 20 -p "$1" $menu_extra_flags ;;
+        *) "$menu_program" $menu_extra_flags "$1" ;;
+    esac
+}
+
+# stdin = rows of (id \t text \t ...), shows the text, returns the chosen rows whole
+pick() {
+    _rows="$(cat)"
+    [ -n "$_rows" ] || return 1
+    _picked="$(printf "%s\n" "$_rows" | cut -f 2 | nl -ba -w 2 -n rz -s '  ' | menu "$1" "$2")" || return 1
+    [ -n "$_picked" ] || return 1
+    printf "%s\n" "$_picked" | sed -nE 's/^ *0*([0-9]+).*/\1/p' | while read -r _n; do
+        printf "%s\n" "$_rows" | sed -n "${_n}p"
+    done
+}
+
+help_info() {
+    printf "
+    binge: %s
+
+    Usage:
+      binge                     pick up where you left off, or search
+      binge [options] <words>   search everything
+      binge [options] <link>    play a link or playlist
+      binge [options] <file>    play a file
+
+    Options:
+      -c, --continue        Continue the last thing you watched
+      -f, --from <source>   Search one source: youtube, archive or files
+      -e, --episode <n>     Episode or range: 3, 2-5, -1 (last), S01E04
+      -S, --select-nth <n>  Take the nth result without asking
+      -q, --quality <q>     best, worst, or a height such as 720
+      -d, --download        Download instead of playing
+      -v, --vlc             Play in VLC
+      -s, --syncplay        Watch with friends through Syncplay
+      -D, --delete          Delete watch history
+          --rofi, --dmenu   Use another menu instead of fzf
+          --no-detach       Keep the player attached to the terminal
+          --exit-after-play Quit when the player closes
+      -U, --update          Update binge
+      -V, --version         Show the version
+      -h, --help            Show this help
+
+    Examples:
+      binge night of the living dead
+      binge -f archive -q 480 beverly hillbillies
+      binge -f files
+      binge -e 2-4 \"https://www.youtube.com/playlist?list=...\"
+    \n" "$(host tagline)"
+    exit 0
+}
+
+# BOOKKEEPING
+
+dep_ch() {
+    command -v "$1" >/dev/null || die "Program $1 not found. Please install it."
+}
+
+# returns the first available program of "prog_a,prog_b,prog_c"
+dep_ch_failover() {
+    [ -z "$1" ] && return 1
+    _prog=${1%%,*}
+    command -v "$_prog" >/dev/null 2>&1 && printf "%s" "$_prog" && return 0
+    [ -e "$_prog" ] && printf "%s" "$_prog" && return 0
+    [ "$1" != "$_prog" ] && dep_ch_failover "${1#*,}"
+}
+
+update_script() {
+    dep_ch "patch"
+    _update="$(curl -fsSL "https://raw.githubusercontent.com/$repo/$branch/binge")" || die "Could not reach $repo ($branch)."
+    printf "%s\n" "$_update" | grep -q '^version_number=' || die "Invalid update from $repo ($branch)."
+    _update="$(printf "%s\n" "$_update" | diff -u "$0" -)" && say "Already the latest version! ($version_number)" && exit 0
+    printf "%s\n" "$_update" | patch "$0" - >&2 || die "Failed to update. Read the line above!"
+    say "Updated!"
+    exit 0
+}
+
+cleanup() {
+    [ -n "$work_dir" ] && rm -rf "$work_dir"
+}
+
+# SOURCES
+# A search prints rows of (key \t text \t title).
+# Loading a key sets item_title and ep_list, rows of (number \t label \t ref).
+# A ref is a file path, a page for yt-dlp, or direct links as "height>url height>url".
+
+library_scan() {
+    find "$library_dir" \( -name '.?*' -o -name '*.photoslibrary' -o -name '*.fcpbundle' -o -name '*.imovielibrary' -o -name '*.tvlibrary' \) -prune -o -type f \( \
+        -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.m4v' -o -iname '*.mov' -o -iname '*.avi' -o -iname '*.webm' -o -iname '*.mpg' -o -iname '*.mpeg' -o -iname '*.ts' -o -iname '*.ogv' -o -iname '*.wmv' \
+        -o -iname '*.mp3' -o -iname '*.m4a' -o -iname '*.flac' -o -iname '*.ogg' -o -iname '*.opus' -o -iname '*.wav' \) -print 2>/dev/null |
+        jq -Rn '
+        def spaces: gsub("[._]|[[:cntrl:]]"; " ") | gsub(" +"; " ");
+        def tidy: spaces | sub("^[ -]+"; "") | sub("[ \\-(\\[]+$"; "");
+        def tags: "(?:2160p|1080p|720p|480p|4k|blu-?ray|brrip|bdrip|web-? ?dl|webrip|hdtv|dvdrip|remux|x26[45]|h ?26[45])";
+        def film: spaces
+            | (capture("^(?<t>.+?) *(?:[(\\[](?<a>(?:19[0-9]{2}|20[0-3][0-9]))[)\\]].*| (?<b>(?:19[0-9]{2}|20[0-3][0-9]))(?: +" + tags + ".*)?)$"; "i")
+                | "\(.t | tidy) (\(.a // .b))")
+              // (sub("[ (\\[]+" + tags + "\\b.*$"; ""; "i") | tidy);
+        [inputs | . as $path | split("/") as $p
+            | ($p[-1] | sub("\\.[^.]+$"; "")) as $name | ($p[-2] // "") as $dir
+            | ($dir | test("^(season|series) *[0-9]+"; "i")) as $in_season
+            | (if $in_season then $p[-3] else $dir end) as $folder
+            | (($name | capture("^(?<t>.*?)[ ._\\-\\[(]*\\bs(?<s>[0-9]{1,2})[ ._-]*e(?<e>[0-9]{1,3})(?<r>.*)$"; "i"))
+                // ($name | capture("^(?<t>|.*?[ ._-])(?<s>[0-9]{1,2})x(?<e>[0-9]{2,3})(?<r>|[^0-9].*)$"))
+                // (if $in_season then
+                        ($dir | capture("(?<s>[0-9]+)")) + ($name | capture("^[^0-9]*(?<e>[0-9]{1,3})(?<r>.*)$")) + {t: ""}
+                    else empty end)
+                // null) as $m
+            | if $m then ($m.t | tidy) as $t
+                | {show: (if $t == "" then ($folder | tidy) else $t end), s: ($m.s | tonumber), e: ($m.e | tonumber),
+                    rest: ($m.r | sub("[ ._(\\[]*" + tags + "\\b.*$"; ""; "i") | tidy), path: $path}
+              else {film: ($name | film), path: $path} end]'
+}
+
+library_search() {
+    library_scan | jq -r --arg q "$1" '
+        ($q | ascii_downcase | gsub("[^[:alnum:]]+"; " ") | split(" ") | map(select(. != ""))) as $words
+        | def hit: (ascii_downcase | gsub("[^[:alnum:]]+"; " ")) as $t | all($words[]; . as $w | $t | contains($w));
+        (map(select(.show and (.show | hit))) | group_by(.show | ascii_downcase)[]
+            | [("show:" + (.[0].show | ascii_downcase)), "\(.[0].show)  · \(length) episode\(if length == 1 then "" else "s" end) · My files", .[0].show]),
+        (map(select(.film and (.film | hit))) | sort_by(.film | ascii_downcase)[] | ["file:" + .path, "\(.film)  · My files", .film])
+        | join("\t")'
+}
+
+library_load() {
+    case "$1" in
+        show:*)
+            _json="$(library_scan | jq -c --arg k "${1#show:}" 'map(select(.show and (.show | ascii_downcase) == $k)) | sort_by(.s, .e)')"
+            item_title="$(printf "%s" "$_json" | jq -r '.[0].show // empty')"
+            ep_list="$(printf "%s" "$_json" | jq -r '
+                def pad: tostring | if length < 2 then "0" + . else . end;
+                to_entries[] | "\(.key + 1)\tS\(.value.s | pad)E\(.value.e | pad)\(if .value.rest == "" then "" else " " + .value.rest end)\t\(.value.path)"')"
+            ;;
+        *)
+            [ -f "${1#file:}" ] || return 1
+            [ -n "$item_title" ] || item_title="$(basename "${1#file:}" | sed 's/\.[^.]*$//')"
+            ep_list="$(printf "1\t%s\t%s" "$item_title" "${1#file:}")"
+            ;;
+    esac
+}
+
+archive_search() {
+    _words="$(printf "%s" "$1" | tr '[:upper:]' '[:lower:]' | tr -s '][+&|!(){}^"~*?:\\/<>=-' ' ')"
+    _found="$(curl -fsS --max-time 25 -G "https://archive.org/advancedsearch.php" \
+        --data-urlencode "q=title:($_words) AND ((mediatype:movies AND collection:($archive_collections)) OR collection:etree)" \
+        --data-urlencode "fl[]=identifier" --data-urlencode "fl[]=title" --data-urlencode "fl[]=year" --data-urlencode "fl[]=mediatype" \
+        --data-urlencode "sort[]=downloads desc" -d "rows=15" -d "output=json" 2>/dev/null)" || return 1
+    printf "%s" "$_found" | jq -r '.response.docs[]
+        | (.title | if type == "array" then .[0] else . end | tostring | gsub("[[:cntrl:]]"; " ")) as $t
+        | (.year // "" | tostring) as $yr
+        | (if $t | contains($yr) then "" else " (\($yr))" end) as $y
+        | "ia:\(.identifier)\t\($t)\($y)  · Internet Archive\(if .mediatype == "etree" then " · concert" else "" end)\t\($t)\($y)"' 2>/dev/null
+}
+
+archive_load() {
+    _id="${1#ia:}"
+    _meta="$(curl -fsSL --max-time 25 "https://archive.org/metadata/$_id")" || return 1
+    [ -n "$item_title" ] || item_title="$(printf "%s" "$_meta" | jq -r '.metadata.title | if type == "array" then .[0] else . end // empty | gsub("[[:cntrl:]]"; " ")')"
+    ep_list="$(printf "%s" "$_meta" | jq -r --arg id "$_id" '
+        def ext: (.name | ascii_downcase | capture("\\.(?<e>[^./]+)$").e) // "";
+        def video: {mp4: 0, m4v: 0, webm: 1, mkv: 2, mov: 2, ogv: 3, avi: 4, mpg: 5, mpeg: 5}[ext];
+        def audio: {mp3: 0, m4a: 0, ogg: 1, opus: 1, flac: 2, wav: 3}[ext];
+        def stem: (if .source == "derivative" and (.original | type) == "string" then .original else .name end) | sub("\\.[^./]+$"; "");
+        def natural: [scan("[0-9]+|[^0-9]+") | if test("^[0-9]") then [0, tonumber] else [1, .] end];
+        def tall: (.height | tonumber? // 0);
+        def seconds: (.length // "0" | tostring | split(":") | reduce .[] as $part (0; . * 60 + ($part | tonumber? // 0)));
+        [.files[]? | select(.private != "true")] as $all
+        | ([$all[] | select(video != null) | . + {rank: video}] | if length > 0 then . else [$all[] | select(audio != null) | . + {rank: audio}] end)
+        | group_by(stem) | sort_by(.[0] | stem | natural)
+        | (map(map(seconds) | max)) as $runs
+        | (if length > 1 and ($runs | min) > 0 and ($runs | max) - ($runs | min) < 3 then [add] else . end) | to_entries[]
+        | .key as $n | .value as $files | ($files | map(.rank) | min) as $best
+        | (($files | map(.title | strings) | first) // ($files[0] | stem | split("/")[-1] | gsub("[._]"; " "))) as $label
+        | "\($n + 1)\t\($label | gsub("[[:cntrl:]]"; " "))\t" + ($files | map(select(.rank == $best)) | sort_by(-tall)
+            | map("\(if tall > 0 then tall else "default" end)>https://archive.org/download/\($id)/\(.name | split("/") | map(@uri) | join("/"))") | join(" "))')"
+}
+
+web_search() {
+    yt-dlp --flat-playlist --no-warnings -J "ytsearch15:$1" 2>/dev/null | jq -r '.entries[]
+        | (.title // "Untitled" | gsub("[[:cntrl:]]"; " ")) as $t
+        | (if .duration then (.duration | floor | "\(if . >= 3600 then "\(. / 3600 | floor)h " else "" end)\(. % 3600 / 60 | floor)m") else "live" end) as $d
+        | "vid:\(.url)\t\($t)  · YouTube · \(.channel // .uploader // "unknown" | gsub("[[:cntrl:]]"; " ")) · \($d)\t\($t)"'
+}
+
+is_media_link() {
+    printf "%s" "${1%%[?#]*}" | grep -qiE '\.(mp4|m4v|mkv|webm|mov|avi|m3u8|mp3|m4a|ogg|opus|flac|wav)$'
+}
+
+web_load() {
+    _url="${1#???:}"
+    if is_media_link "$_url"; then
+        [ -n "$item_title" ] || item_title="$(basename "${_url%%[?#]*}")"
+        ep_list="$(printf "1\t%s\tdefault>%s" "$item_title" "$_url")"
+        return 0
+    fi
+    dep_ch "yt-dlp"
+    if [ "${1%%:*}" = "vid" ] && [ -n "$item_title" ]; then
+        ep_list="$(printf "1\t%s\t%s" "$item_title" "$_url")"
+        return 0
+    fi
+    _json="$(yt-dlp --flat-playlist --no-warnings --playlist-end 200 -J -- "$_url")" || return 1
+    item_title="$(printf "%s" "$_json" | jq -r '.title // .id // "Untitled" | gsub("[[:cntrl:]]"; " ")')"
+    ep_list="$(printf "%s" "$_json" | jq -r --arg url "$_url" '
+        def leaves: if .entries then .entries[] | leaves else . end;
+        if .entries then [leaves] else [{title, url: $url}] end | to_entries[]
+        | "\(.key + 1)\t\(.value.title // "Untitled" | gsub("[[:cntrl:]]"; " "))\t\(.value.url // .value.webpage_url)"')"
+}
+
+wants() {
+    [ -z "$from" ] || [ "$from" = "$1" ]
+}
+
+search_all() {
+    wants files && [ -d "$library_dir" ] && { library_search "$1" >"$work_dir/1" || say source_down "your files"; } &
+    wants archive && { archive_search "$1" >"$work_dir/2" || say source_down "the Internet Archive"; } &
+    if wants youtube; then
+        if command -v yt-dlp >/dev/null; then
+            { web_search "$1" >"$work_dir/3" || say source_down "YouTube"; } &
+        else
+            say need_ytdlp
+        fi
+    fi
+    wait
+    cat "$work_dir/1" "$work_dir/2" "$work_dir/3" 2>/dev/null
+    return 0
+}
+
+load_item() {
+    ep_list=""
+    say tuning
+    case "$item_key" in
+        show:* | file:*) library_load "$item_key" ;;
+        ia:*) archive_load "$item_key" ;;
+        *) web_load "$item_key" ;;
+    esac || die no_media "${item_title:-$item_key}"
+    [ -n "$ep_list" ] || die no_media "${item_title:-$item_key}"
+    ep_total="$(printf "%s\n" "$ep_list" | wc -l | tr -d '[:space:]')"
+}
+
+# HISTORY: rows of (key \t number \t label \t total \t title), newest last
+
+forget() {
+    while IFS= read -r _row; do
+        [ "${_row%%"$tab"*}" = "$item_key" ] || printf "%s\n" "$_row"
+    done <"$histfile" >"$histfile.new"
+    mv "$histfile.new" "$histfile"
+}
+
+# $1 = episode number
+remember() {
+    forget
+    printf "%s\t%s\t%s\t%s\t%s\n" "$item_key" "$1" "$(ep_label "$1")" "$ep_total" "$item_title" >>"$histfile"
+}
+
+# $1 = history row
+restore() {
+    item_key="$(printf "%s" "$1" | cut -f 1)"
+    item_title="$(printf "%s" "$1" | cut -f 5)"
+    load_item
+    # the label wins over the number, since new files can shift the numbering
+    ep_no="$(printf "%s\n" "$ep_list" | cut -f 1,2 | grep -m 1 -F -- "$tab$(printf "%s" "$1" | cut -f 3)" | cut -f 1)"
+    [ -n "$ep_no" ] || ep_no="$(printf "%s" "$1" | cut -f 2)"
+}
+
+history_rows() {
+    sed '1!G;h;$!d' "$histfile" | while IFS="$tab" read -r _key _no _label _total _title; do
+        [ "$_total" = 1 ] && _text="$_title" || _text="$_title  · $_no of $_total · $_label"
+        printf "%s\t%s\t%s\t%s\t%s\n" "$_key" "$_text" "$_label" "$_no" "$_title"
+    done
+}
+
+# EPISODES
+
+ep_field() {
+    printf "%s\n" "$ep_list" | sed -n "${1}p" | cut -f "$2"
+}
+
+ep_label() {
+    ep_field "$1" 2
+}
+
+full_title() {
+    if [ "$ep_total" = 1 ]; then printf "%s" "$item_title"; else printf "%s - %s" "$item_title" "$(ep_label "$ep_no")"; fi
+}
+
+# turns 3, -1 or S01E04 into an episode number
+ep_number() {
+    case "$1" in
+        -1) _no="$ep_total" ;;
+        [sS][0-9]*) _no="$(printf "%s\n" "$ep_list" | cut -f 1,2 | grep -m 1 -iE "${tab}$1( |\$)" | cut -f 1)" ;;
+        *[!0-9]* | "") _no="" ;;
+        *) _no="$(printf "%s" "$1" | sed 's/^0*//')" ;;
+    esac
+    [ -n "$_no" ] && [ "$_no" -le "$ep_total" ] && printf "%s" "$_no"
+}
+
+# $1 = "3", "2-5", "2 5", "2--1", "S01E01-S01E03"; sets ep_no and ep_end
+set_range() {
+    _first="$(printf "%s" "$1" | sed -E 's/^(-1|[^ -]+)([ -].*)?$/\1/')"
+    _last="${1#"$_first"}"
+    _last="${_last#[ -]}"
+    ep_no="$(ep_number "$_first")" || die bad_episode "$1"
+    ep_end="$ep_no"
+    [ -z "$_last" ] || ep_end="$(ep_number "$_last")" || die bad_episode "$1"
+    [ "$ep_no" -le "$ep_end" ] || die bad_episode "$1"
+}
+
+choose_episode() {
+    _chosen="$(printf "%s\n" "$ep_list" | pick "$(host episodes)" "$menu_multi_flag" | cut -f 1)"
+    [ -n "$_chosen" ] || return 1
+    ep_no="$(printf "%s\n" "$_chosen" | sort -n | head -n 1)"
+    ep_end="$(printf "%s\n" "$_chosen" | sort -n | tail -n 1)"
+}
+
+# PLAYING
+
+web_format() {
+    case "$quality" in
+        best) printf "bv*+ba/b" ;;
+        worst) printf "wv*+wa/w" ;;
+        *) printf "bv*[height<=%s]+ba/b[height<=%s]/b" "$quality" "$quality" ;;
+    esac
+}
+
+# $1 = "height>url height>url", best first
+direct_link() {
+    case "$quality" in
+        best) printf "%s" "${1%% *}" ;;
+        worst) printf "%s" "${1##* }" ;;
+        *)
+            for _link in $1; do
+                [ "${_link%%>*}" = "default" ] || [ "${_link%%>*}" -le "$quality" ] && break
+            done
+            printf "%s" "$_link"
+            ;;
+    esac | sed 's/^[^>]*>//'
+}
+
+# sets video_link, audio_link and format
+resolve() {
+    ref="$(ep_field "$ep_no" 3)"
+    audio_link="" format=""
+    case "$ref" in
+        /*) video_link="$ref" ;;
+        *">"*) video_link="$(direct_link "$ref")" ;;
+        *)
+            case "$player" in
+                *mpv* | *iina* | *yncplay* | download)
+                    format="$(web_format)"
+                    video_link="$ref"
+                    ;;
+                *)
+                    _links="$(yt-dlp --no-warnings --no-playlist -g -f "$(web_format)" -- "$ref")" || die no_media "$(full_title)"
+                    video_link="$(printf "%s\n" "$_links" | sed -n 1p)"
+                    audio_link="$(printf "%s\n" "$_links" | sed -n 2p)"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+# shellcheck disable=SC2086
+download() {
+    _name="$(full_title | tr '<>:"/\\|?*' '_')"
+    case "$ref" in
+        /*)
+            say already_local "$ref"
+            return 0
+            ;;
+        *) ;;
+    esac
+    say downloading "$_name"
+    if [ -n "$format" ]; then
+        command -v ffmpeg >/dev/null || format="b"
+        yt-dlp --no-playlist -f "$format" -P "$download_dir" -o "$(printf "%s" "$_name" | sed 's/%/%%/g').%(ext)s" $player_extra_flags -- "$video_link"
+    else
+        _ext="${video_link%%[?#]*}"
+        _ext="${_ext##*.}"
+        [ "$_ext" = "m3u8" ] && dep_ch "yt-dlp" && { yt-dlp -P "$download_dir" -o "$_name.%(ext)s" -- "$video_link" || return 1; } && say downloaded "$download_dir" && return 0
+        curl -fL --progress-bar -C - -o "$download_dir/$_name.$_ext.part" "$video_link" && mv "$download_dir/$_name.$_ext.part" "$download_dir/$_name.$_ext"
+    fi || return 1
+    say downloaded "$download_dir"
+}
+
+launch() {
+    if [ "$no_detach" = 1 ]; then
+        "$@"
+        player_status=$?
+    else
+        nohup "$@" >/dev/null 2>&1 &
+    fi
+}
+
+# shellcheck disable=SC2086
+play_episode() {
+    resolve
+    _title="$(full_title)"
+    case "$player" in
+        debug)
+            printf "Title: %s\nVideo: %s\nAudio: %s\nFormat: %s\n" "$_title" "$video_link" "$audio_link" "$format"
+            return 0
+            ;;
+        download)
+            download || die "Download failed: $_title"
+            return 0
+            ;;
+        *) ;;
+    esac
+    # wait for the previous player to close (in range selection)
+    wait
+    banner "$ep_no"
+    say now_playing "$_title"
+    remember "$ep_no"
+    case "$player" in
+        android_mpv) launch am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n is.xyz.mpv/.MPVActivity -e "title" "$_title" $player_extra_flags ;;
+        android_vlc) launch am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity -e "title" "$_title" $player_extra_flags ;;
+        *flatpak*mpv*) launch flatpak run io.mpv.Mpv --save-position-on-quit ${format:+--ytdl-format="$format"} $player_extra_flags --force-media-title="$_title" -- "$video_link" ;;
+        *mpv*) launch "$player" --save-position-on-quit ${format:+--ytdl-format="$format"} $player_extra_flags --force-media-title="$_title" -- "$video_link" ;;
+        *iina*)
+            # --keep-running hangs when IINA is already open
+            pgrep -x IINA >/dev/null 2>&1 && _keep="" || _keep="--keep-running"
+            launch "$player" --no-stdin $_keep ${format:+--mpv-ytdl-format="$format"} $player_extra_flags --mpv-force-media-title="$_title" "$video_link"
+            ;;
+        *vlc* | *VLC*) launch "$player" $player_extra_flags --play-and-exit --meta-title="$_title" "$video_link" ${audio_link:+":input-slave=$audio_link"} ;;
+        *yncplay*) launch "$player" $player_extra_flags "$video_link" -- ${format:+--ytdl-format="$format"} --force-media-title="$_title" ;;
+        catt) launch catt cast $player_extra_flags "$video_link" ;;
+        iSH)
+            printf "\033]8;;vlc://%s\a~~~~~~~~~~~~~~~~~~~~\n~ Tap to open VLC ~\n~~~~~~~~~~~~~~~~~~~~\033]8;;\a\n" "$video_link"
+            sleep 5
+            ;;
+        *) launch "$player" $player_extra_flags "$video_link" ;;
+    esac
+    [ "$exit_after_play" = 1 ] && [ "$ep_no" = "$ep_end" ] && exit "${player_status:-0}"
+    return 0
+}
+
+play() {
+    while :; do
+        play_episode
+        [ "$ep_no" -lt "$ep_end" ] || break
+        ep_no=$((ep_no + 1))
+    done
+}
+
+# MAIN
+
+tab="$(printf '\t')"
+archive_collections="feature_films OR classic_tv OR classic_cartoons OR silent_films OR SciFi_Horror OR prelinger OR nasa"
+
+library_dir="${BINGE_LIBRARY:-$HOME/Movies}"
+download_dir="${BINGE_DOWNLOAD_DIR:-.}"
+quality="${BINGE_QUALITY:-best}"
+player="${BINGE_PLAYER:-}"
+player_extra_flags="${BINGE_PLAYER_FLAGS:-}"
+no_detach="${BINGE_NO_DETACH:-0}"
+exit_after_play="${BINGE_EXIT_AFTER_PLAY:-0}"
+menu_program="${BINGE_MENU:-fzf}"
+menu_extra_flags="${BINGE_MENU_FLAGS:-}"
+branch="${BINGE_BRANCH:-binge}"
+hist_dir="${BINGE_HIST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/binge}"
+histfile="$hist_dir/history"
+from="" query="" ep_no="" ep_end="" index="" ep_arg="" mode="home" item_key="" item_title="" work_dir=""
+
+[ "$exit_after_play" = 1 ] && no_detach=1
+platform="$(uname -a | cut -d " " -f 1,3-)"
+mac_vlc="/Applications/VLC.app/Contents/MacOS/VLC"
+
+# not opening from a terminal
+if [ ! -t 0 ]; then
+    command -v dmenu >/dev/null && menu_program=dmenu
+    command -v rofi >/dev/null && menu_program=rofi
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -f | --from | -e | --episode | -r | --range | -S | --select-nth | -q | --quality) [ $# -ge 2 ] || die "Missing value for $1!" ;;
+        *) ;;
+    esac
+    case "$1" in
+        -c | --continue) mode="continue" ;;
+        -f | --from)
+            case "$2" in
+                youtube | archive | files) from="$2" ;;
+                *) die "Unknown source: $2. Choose youtube, archive or files." ;;
+            esac
+            shift
+            ;;
+        -e | --episode | -r | --range) ep_arg="$2" && shift ;;
+        -S | --select-nth) index="$2" && shift ;;
+        -q | --quality) quality="${2%p}" && shift ;;
+        -d | --download) player="download" ;;
+        -v | --vlc)
+            case "$platform" in
+                *ndroid*) player="android_vlc" ;;
+                *MINGW* | *WSL2*) player="vlc.exe" ;;
+                *ish*) player="iSH" ;;
+                *) player="$(dep_ch_failover "vlc,$mac_vlc")" || die "VLC not found. Please install it." ;;
+            esac
+            ;;
+        -s | --syncplay)
+            case "$platform" in
+                *Darwin*) player="/Applications/Syncplay.app/Contents/MacOS/syncplay" ;;
+                *MINGW*) player="syncplay.exe" ;;
+                *) player="syncplay" ;;
+            esac
+            ;;
+        -D | --delete)
+            [ -f "$histfile" ] && : >"$histfile"
+            say history_cleared
+            exit 0
+            ;;
+        --rofi) menu_program=rofi ;;
+        --dmenu) menu_program=dmenu ;;
+        --no-detach) no_detach=1 ;;
+        --exit-after-play) exit_after_play=1 && no_detach=1 ;;
+        -U | --update) update_script ;;
+        -V | --version) printf "%s\n" "$version_number" && exit 0 ;;
+        -h | --help) help_info ;;
+        --)
+            shift
+            query="${query:+$query }$*"
+            break
+            ;;
+        -?*) die "Unknown option: $1. Try binge --help" ;;
+        *) query="${query:+$query }$1" ;;
+    esac
+    shift
+done
+
+case "$quality" in
+    best | worst) ;;
+    *[!0-9]* | "") die "Unknown quality: $quality. Try best, worst or 720." ;;
+    *) ;;
+esac
+case "$index" in
+    *[!0-9]* | 0) die "-S needs a result number, such as 1." ;;
+    *) ;;
+esac
+
+if [ -z "$player" ]; then
+    case "$platform" in
+        *Darwin*) player="$(dep_ch_failover "iina,/Applications/IINA.app/Contents/MacOS/iina-cli,mpv,vlc,$mac_vlc")" || die "No player found. Install IINA, mpv or VLC." ;;
+        *ndroid*) player="android_mpv" ;;
+        *MINGW* | *WSL2*) player="mpv.exe" ;;
+        *ish*) player="iSH" ;;
+        *) player="$(dep_ch_failover "mpv,$HOME/.local/share/flatpak/app/io.mpv.Mpv/,/var/lib/flatpak/app/io.mpv.Mpv/,vlc")" || die "No player found. Install mpv or VLC." ;;
+    esac
+fi
+
+dep_ch "curl"
+dep_ch "jq"
+case "$player" in
+    debug | download | android* | iSH) ;;
+    *flatpak*) dep_ch "flatpak" ;;
+    *) dep_ch "$player" ;;
+esac
+
+menu_multi_flag=""
+[ "$menu_program" = "fzf" ] && menu_multi_flag="-m"
+[ "$menu_program" = "rofi" ] && menu_multi_flag="-multi-select"
+
+{ mkdir -p "$hist_dir" && touch "$histfile"; } || die "Cannot write to $hist_dir"
+work_dir="$(mktemp -d)" || exit 1
+trap cleanup EXIT
+trap 'exit 1' INT HUP TERM
+
+[ -n "$query" ] || [ -n "$from" ] && [ "$mode" = "home" ] && mode="search"
+case "$query" in
+    http://* | https://*) mode="link" ;;
+    *) [ -n "$query" ] && [ -f "$query" ] && mode="file" ;;
+esac
+
+banner 0
+
+if [ "$mode" = "home" ]; then
+    if [ -s "$histfile" ]; then
+        say welcome_back
+        dep_ch "$menu_program"
+        choice="$({ history_rows && printf "new\t%s\n" "$(host new_search)"; } | pick "$(host resume_menu)")" || exit 0
+        case "$choice" in
+            new"$tab"*) mode="search" ;;
+            *) mode="resume" ;;
+        esac
+    else
+        mode="search"
+    fi
+fi
+
+case "$mode" in
+    continue)
+        [ -s "$histfile" ] || die nothing_saved
+        restore "$(tail -n "${index:-1}" "$histfile" | head -n 1)"
+        ;;
+    resume)
+        choice="$(printf "%s" "$choice" | cut -f 1)"
+        restore "$(while IFS= read -r _row; do [ "${_row%%"$tab"*}" = "$choice" ] && printf "%s" "$_row"; done <"$histfile")"
+        ;;
+    link)
+        item_key="web:$query"
+        load_item
+        ;;
+    file)
+        item_key="file:$(cd "$(dirname "$query")" && pwd)/$(basename "$query")"
+        load_item
+        ;;
+    *)
+        if [ -z "$query" ] && [ "$from" != "files" ]; then
+            while [ -z "$query" ]; do
+                if [ "$menu_program" = "fzf" ]; then
+                    printf "%s%s%s" "$pink" "$(host ask)" "$off" >&2
+                    read -r query || exit 1
+                else
+                    query="$(: | menu "$(host ask)")" || exit 1
+                fi
+            done
+            case "$query" in
+                http://* | https://*) item_key="web:$query" ;;
+                *) ;;
+            esac
+        fi
+        if [ -z "$item_key" ]; then
+            [ -n "$query" ] && say searching "$query"
+            results="$(search_all "$query")"
+            [ -n "$results" ] || { [ -z "$query" ] && die empty_library "$library_dir"; }
+            [ -n "$results" ] || die no_results "$query"
+            if [ -n "$index" ]; then
+                result="$(printf "%s\n" "$results" | sed -n "${index}p")"
+                [ -n "$result" ] || die "There is no result number $index!"
+            else
+                dep_ch "$menu_program"
+                result="$(printf "%s\n" "$results" | pick "$(host results)")" || exit 0
+            fi
+            item_key="$(printf "%s" "$result" | cut -f 1)"
+            item_title="$(printf "%s" "$result" | cut -f 3)"
+        fi
+        load_item
+        ;;
+esac
+
+if [ -n "$ep_arg" ]; then
+    set_range "$ep_arg"
+elif [ -n "$ep_no" ]; then
+    ep_end="$ep_no"
+elif [ "$ep_total" = 1 ]; then
+    ep_no=1 ep_end=1
+else
+    dep_ch "$menu_program"
+    choose_episode || exit 0
+fi
+
+play
+[ "$player" = "download" ] || [ "$player" = "debug" ] && exit 0
+
+dep_ch "$menu_program"
+while :; do
+    cmd="$({
+        [ "$ep_no" -lt "$ep_total" ] && printf "next\tNext\n"
+        printf "replay\tReplay\n"
+        [ "$ep_no" -gt 1 ] && printf "previous\tPrevious\n"
+        [ "$ep_total" -gt 1 ] && printf "select\tPick an episode\n"
+        [ "${ref#/}" = "$ref" ] && printf "quality\tChange quality\n"
+        printf "save\tSave my spot and quit\nfinish\tFinished it, quit\n"
+    } | pick "$(host after)" | cut -f 1)"
+    case "$cmd" in
+        next) ep_no=$((ep_no + 1)) ;;
+        replay) ;;
+        previous) ep_no=$((ep_no - 1)) ;;
+        select) choose_episode || continue ;;
+        quality)
+            new_quality="$(printf "best\tBest\n1080\t1080p\n720\t720p\n480\t480p\n360\t360p\nworst\tSmallest\n" | pick "$(host quality)" | cut -f 1)"
+            [ -n "$new_quality" ] || continue
+            quality="$new_quality"
+            ;;
+        finish)
+            if [ "$ep_no" -lt "$ep_total" ]; then
+                remember $((ep_no + 1))
+                say up_next "$(ep_label $((ep_no + 1)))"
+            else
+                forget
+                say finished "$item_title"
+            fi
+            exit 0
+            ;;
+        *)
+            say saved
+            exit 0
+            ;;
+    esac
+    [ "$cmd" = "select" ] || ep_end="$ep_no"
+    play
+done
+
+# binge
+#
+# A modified version of ani-cli (https://github.com/pystardust/ani-cli), changed in December 2026:
+# the anime scraper was replaced with YouTube, web video, Internet Archive and local file sources.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
