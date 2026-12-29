@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="1.0.0"
+version_number="1.0.1"
 repo="${BINGE_REPO:-mishastarrrr-ctrl/binge}"
 
 # THE HOST: every line binge says out loud lives here
@@ -499,7 +499,7 @@ play_episode() {
             pgrep -x IINA >/dev/null 2>&1 && _keep="" || _keep="--keep-running"
             launch "$player" --no-stdin $_keep ${format:+--mpv-ytdl-format="$format"} $player_extra_flags --mpv-force-media-title="$_title" "$video_link"
             ;;
-        *vlc* | *VLC*) launch "$player" $player_extra_flags --play-and-exit --meta-title="$_title" "$video_link" ${audio_link:+":input-slave=$audio_link"} ;;
+        *vlc* | *VLC*) launch "$player" --ipv4-timeout=30000 $player_extra_flags --play-and-exit --meta-title="$_title" "$video_link" ${audio_link:+":input-slave=$audio_link"} ;;
         *yncplay*) launch "$player" $player_extra_flags "$video_link" -- ${format:+--ytdl-format="$format"} --force-media-title="$_title" ;;
         catt) launch catt cast $player_extra_flags "$video_link" ;;
         iSH)
